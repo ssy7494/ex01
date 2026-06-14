@@ -1,0 +1,266 @@
+import os
+import time
+from konlpy.tag import Okt
+
+import pandas as pd
+from datetime import datetime
+from dotenv import load_dotenv
+
+from review_report import review_improvement_report
+from review_define import run_review_predict
+
+from modules.DBManager import DBManager
+
+#STORE (업체 정보 테이블) 가공 중 ADDRESS_JI 처리
+def get_ji_address(full_address):
+    # 예시: '전북 전주시 완산구 팔달로 180' -> '전북 전주시 완산구' 까지만 우선 추출
+    # 실제 데이터셋에 지번 정보가 없다면, 시/군/구까지만 넣는 것이 가장 안전합니다.
+    parts = full_address.split(' ')
+    if len(parts) >= 3:
+        return f"{parts[0]} {parts[1]} {parts[2]}"
+    return full_address
+
+class DataProcess:
+    def __init__(self):
+       # .env 파일은 루트(D:\jreview)에 있으므로 한 단계 위('..')로 올라가서 찾습니다.
+        load_dotenv(dotenv_path='D:\\jreview\\04.data\\.env')
+        
+        # CSV 파일 로드 (이 파일이 있는 폴더 기준 경로 → 어느 위치에서 실행해도 동작)
+        BASE_DIR = os.path.dirname(__file__)
+        self.df_list   = pd.read_csv(os.path.join(BASE_DIR, 'store_list.csv'))
+        self.df_info   = pd.read_csv(os.path.join(BASE_DIR, 'store_info.csv'))
+        self.df_menu   = pd.read_csv(os.path.join(BASE_DIR, 'menu.csv'))
+        self.df_review = pd.read_csv(os.path.join(BASE_DIR, 'review.csv'))
+        
+        # DB 매니저 객체 생성
+        self.db = DBManager()
+
+    def DBOpen(self):
+        # .env 값을 읽어 DBManager.DBOpen에 넘겨줍니다
+        host   = os.getenv('host')
+        user   = os.getenv('user')
+        passwd = os.getenv('passwd')
+        dbname = os.getenv('dbname')
+        return self.db.DBOpen(host, user, passwd, dbname)
+
+    def DBClose(self):
+        self.db.DBClose()
+
+    def ProcessInfo(self):
+        print("\n--- STORE 데이터 등록 ---")
+
+        """
+        기존 데이터를 삭제한다.
+        """    
+        self.db.RunSQL("DELETE FROM WORD")
+        self.db.RunSQL("DELETE FROM REVIEW")
+        self.db.RunSQL("DELETE FROM MENU")
+        self.db.RunSQL("DELETE FROM STORE")
+
+        total = len(self.df_info)
+
+        sql = """
+            INSERT INTO STORE 
+            (STORE_CODE, STORE_NAME, ADDRESS_DO, ADDRESS_JI, PHONE, BUSINESS_HOURS, 
+             PARKING, AMENITY, LAT, LNG, CATEGORY, STAR, STORE_IMAGE_URL, AREA, PN_RATE, AI_REPORT)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """
+
+        for i, row in self.df_info.iterrows():
+            print(f"{ i + 1 } / { total }번째 업체 처리중....")
+
+            code = row['업체코드']
+
+            #상권(상권 구분 값 얻기)
+            area = self.df_list[ self.df_list["업체코드"] == code ]["상권"]
+            area = str(area.iloc[0]).strip()
+            
+            """
+            #업체리뷰 목록 얻기
+            review_list = []
+            items = self.df_review[ self.df_review["업체코드"] == code ]["리뷰내용"]
+            for j in range(0,len(items)) :
+                review_list.append(str(items.iloc[j]))
+            ai_report = review_improvement_report(review_list)
+            """
+
+            # adderss_ji 전처리 함수 불러와서 사용. Nan 대비 해서 예외 처리
+            raw_address = str(row['주소']).strip() if pd.notna(row['주소']) else ""
+            ji_address  = get_ji_address(raw_address) if raw_address else ""
+
+            datas = (
+                row['업체코드'], row['업체명'], row['주소'], ji_address, 
+                row['전화번호'], row['영업시간'], row['주차여부'], row['편의성정보'], 
+                float(row['위도']), float(row['경도']), row['업체카테고리'], float(row['별점']), 
+                row['업체사진'], area, 0.0, None
+            )
+            self.db.RunSQL(sql, datas)            
+
+    def ProcessMenu(self):
+        print("\n--- MENU 데이터 등록 ---")
+
+        """
+        기존 데이터를 삭제한다.
+        """
+        self.db.RunSQL("DELETE FROM MENU")
+
+        sql = """
+            INSERT INTO MENU (STORE_CODE, MENU_NAME, MENU_PRICE, CNT, BEST)
+            VALUES (%s, %s, %s, %s, %s)
+        """
+        for i, row in self.df_menu.iterrows():
+            content = str(row['메뉴내용']) if pd.notna(row['메뉴내용']) else ""
+            is_best = 1 if '대표메뉴' in content else 0
+            
+            datas = (row['업체코드'], row['메뉴명'], int(row['메뉴가격']), 0, is_best)
+            self.db.RunSQL(sql, datas)
+
+    def ProcessReview(self):
+        print("\n--- REVIEW 데이터 등록 ---")
+        
+        okt   = Okt()
+
+        """
+        기존 데이터를 삭제한다.
+        """
+        self.db.RunSQL("DELETE FROM WORD")
+        self.db.RunSQL("DELETE FROM REVIEW")
+                
+        sql = """
+            INSERT INTO REVIEW 
+            (STORE_CODE, CONTENT, WRITTEN_DT, YEAR, MONTH, DAY, REVIEW_PN, PN_SCORE)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """
+        
+        total = len(self.df_review)
+
+        for i, row in self.df_review.iterrows():
+            print(f"{ i + 1 } / { total }번째 리뷰 처리중....")
+
+            #긍정,부정 등을 검사한다.
+            word_pn,pn_score = run_review_predict(row['리뷰내용']);
+
+            dt = datetime.strptime(row['작성일'], "%Y-%m-%d")
+            datas = (
+                row['업체코드'], row['리뷰내용'], row['작성일'], 
+                dt.year, dt.month, dt.day, word_pn, pn_score
+            )
+            self.db.RunSQL(sql, datas)
+
+            self.db.OpenSQL("SELECT LAST_INSERT_ID() AS CODE")
+            review_code = self.db.getData(0)["CODE"];  #등록된 리뷰 코드를 얻는다.
+            self.db.CloseSQL()
+            
+
+            #리뷰 단어 처리
+            #words = okt.morphs(row['리뷰내용'])   # 모든 품사를 추출
+            #words = okt.nouns(row['리뷰내용'])      # 명사만 추출
+            words = okt.pos(row['리뷰내용'])      # 명사만 추출
+        
+            sql_word = """
+                INSERT INTO WORD 
+                (REVIEW_CODE, WORD, WORD_PN)
+                VALUES (%s, %s, %s)
+            """            
+            for item in words :
+                word  = item[0]  #단어
+                pumsa = item[1] #품사
+                #print(f"{word}:{pumsa}")
+                if pumsa == "Noun" or pumsa == "Adjective" or pumsa == "Verb" :
+                    #명사,동사,형용사만 등록
+                    datas = (
+                        review_code, word,word_pn
+                    )
+                    self.db.RunSQL(sql_word, datas)
+        '''
+    def RunAfter(self) :
+        #메뉴에 대한 언급횟수 업데이트 방향 
+        SELECT MENU_CODE,MENU_NAME,STORE_CODE FROM MENU
+
+        MENU_CODE = 1
+        MENU_NAME  = "국밥"
+        STORE_CODE = "ST001"
+
+        SELECT COUNT(*) AS TOTAL 
+        FROM REVIEW
+        WHERE STORE_CODE = 'ST001' AND CONTENT LIKE '%국밥%'
+
+
+        UPDATE MENU SET CNT = 10 WHERE MENU_CODE = 1
+       '''
+    def RunAfter(self) :
+        print("\n--- 마무리 작업: 메뉴 언급 횟수 업데이트 ---")
+        
+        
+        sql = """
+            UPDATE MENU M
+            SET CNT = (
+                SELECT COUNT(*) 
+                FROM REVIEW R 
+                WHERE R.STORE_CODE = M.STORE_CODE 
+                AND R.CONTENT LIKE CONCAT('%', M.MENU_NAME, '%')
+            )
+        """
+        
+        try:
+            self.db.RunSQL(sql)
+            print("메뉴 언급 횟수(CNT) 업데이트가 성공적으로 완료되었습니다!")
+        except Exception as e:
+            print(f"메뉴 언급 횟수 업데이트 중 오류 발생: {e}")  
+
+        #AI 개선사항 업데이트 
+    def ProcessAIReport(self) :
+        print("\n--- AI 개선사항 업데이트 ---")
+        
+        self.db.OpenSQL("SELECT STORE_CODE FROM STORE WHERE AI_REPORT IS NULL")
+        targets = self.db.getAll()
+
+        total = len(targets)
+        for i, item in enumerate(targets):
+            code = item['STORE_CODE']
+            # 
+            try:
+                items = self.df_review[self.df_review["업체코드"] == code]["리뷰내용"]
+                if not items.empty:
+                    # AI 분석 함수
+                    ai_report = review_improvement_report(items.astype(str).tolist())
+                else:
+                    ai_report = "리뷰 없음"
+            except Exception as e:
+                ai_report = f"분석 오류: {e}"
+
+            #DB 업데이트
+            sql = "UPDATE STORE SET AI_REPORT = %s WHERE STORE_CODE = %s"
+            self.db.RunSQL(sql, (ai_report, code))
+
+            print(f"{i + 1} / {total}번째 업체 업데이트 완료: {code}")
+            time.sleep(1)
+
+            '''
+            review_list = []
+            items = self.df_review[ self.df_review["업체코드"] == code ]["리뷰내용"]
+            for j in range(0,len(items)) :
+                review_list.append(str(items.iloc[j]))
+            ai_report = review_improvement_report(review_list)
+            '''
+
+# 메인 실행 흐름
+if __name__ == "__main__":
+    data = DataProcess()
+    if data.DBOpen():
+        try:
+            #기본 데이터 등록 처리
+            data.ProcessInfo()
+            #data.ProcessMenu()
+            #data.ProcessReview()
+
+            #데이터 등록 후 마무리 작업처리
+            #data.ProcessAIReport()
+            #data.RunAfter()
+            
+            #print("\n STORE, MENU, REVIEW 데이터 이관이 완료되었습니다!")
+            print("\n AI 리포트 업데이트가 완료되었습니다!")
+        except Exception as e:
+            print(f"오류 발생: {e}")
+        finally:
+            data.DBClose()
